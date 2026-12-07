@@ -11,11 +11,20 @@ type FeedImage = {
   url?: string;
 };
 
+type FeedCategory = {
+  term?: string;
+};
+
+type FeedAuthor = {
+  name?: FeedText;
+};
+
 type FeedEntry = {
   title?: FeedText;
   content?: FeedText;
   published?: FeedText;
-  category?: FeedText[];
+  category?: FeedCategory[];
+  author?: FeedAuthor[];
   link?: FeedLink[];
   media$thumbnail?: FeedImage;
 };
@@ -27,19 +36,15 @@ type BooksFeed = {
   };
 };
 
-type Book = {
-  title: string;
-  description: string;
-  category: string;
-  coverUrl?: string;
-  downloadUrl?: string;
-  publishedAt?: string;
+export type BookWithLanguage = Book & {
+  language?: string;
 };
+
+import LibraryClient, { type Book } from "./library-client";
 
 const FEED_URL =
   "https://books.abdemustafa.com/feeds/posts/default?alt=json";
-
-export const dynamic = "force-dynamic";
+const DAWAT_LIBRARY_URL = "https://www.dawateislami.net/bookslibrary/";
 
 function decodeHtml(value: string) {
   return value
@@ -64,7 +69,7 @@ function stripMarkup(value: string) {
     .trim();
 }
 
-function getBook(entry: FeedEntry): Book | null {
+function getBook(entry: FeedEntry): BookWithLanguage | null {
   const title = entry.title?.$t?.trim();
   if (!title) return null;
 
@@ -76,14 +81,25 @@ function getBook(entry: FeedEntry): Book | null {
     return value.includes(".pdf") || value.includes("download") || value.includes("pdf");
   });
   const pageLink = entry.link?.find((link) => link.rel === "alternate")?.href;
+  const authorNames = new Set(
+    entry.author
+      ?.map((author) => author.name?.$t?.trim().toLowerCase())
+      .filter(Boolean),
+  );
+  const categories = entry.category
+    ?.map((category) => category.term?.trim())
+    .filter((category): category is string => Boolean(category))
+    .filter((category) => !authorNames.has(category.toLowerCase()));
 
   return {
     title,
     description: stripMarkup(content).slice(0, 180),
-    category: entry.category?.[0]?.$t ?? "Books",
+    category: categories?.join(", ") || "Books",
     coverUrl: imageMatch?.[1] ?? entry.media$thumbnail?.url,
     downloadUrl: downloadLink?.[1] ?? pageLink,
     publishedAt: entry.published?.$t,
+    actionLabel: "PDF",
+    language: "Urdu",
   };
 }
 
@@ -91,7 +107,7 @@ async function getBooks(): Promise<Book[]> {
   try {
     const pageSize = 150;
     const firstPageUrl = `${FEED_URL}&max-results=${pageSize}&start-index=1`;
-    const response = await fetch(firstPageUrl, { cache: "no-store" });
+    const response = await fetch(firstPageUrl, { cache: "force-cache" });
     if (!response.ok) {
       throw new Error(`Books feed returned ${response.status}`);
     }
@@ -103,7 +119,7 @@ async function getBooks(): Promise<Book[]> {
     for (let startIndex = pageSize + 1; startIndex <= totalResults; startIndex += pageSize) {
       const pageResponse = await fetch(
         `${FEED_URL}&max-results=${pageSize}&start-index=${startIndex}`,
-        { cache: "no-store" },
+        { cache: "force-cache" },
       );
       if (!pageResponse.ok) {
         throw new Error(`Books feed page returned ${pageResponse.status}`);
@@ -121,119 +137,112 @@ async function getBooks(): Promise<Book[]> {
   }
 }
 
-function formatDate(value?: string) {
-  if (!value) return "";
-  return new Intl.DateTimeFormat("en", { month: "short", year: "numeric" }).format(
-    new Date(value),
-  );
+type DawatSearchHit = {
+  _source?: {
+    title?: string;
+    normal_name?: string;
+    description?: string;
+    roman_url?: string;
+    img_url?: string;
+    category_name?: string;
+    language?: string;
+    language_code?: string;
+  };
+};
+
+type DawatSearchResponse = {
+  hits?: DawatSearchHit[];
+  total?: {
+    value?: number;
+  };
+};
+
+function getDawatBookFromHit(hit: DawatSearchHit): BookWithLanguage | null {
+  const source = hit._source;
+  if (!source) return null;
+
+  const title = source.title?.trim() || source.normal_name?.trim();
+  if (!title) return null;
+
+  const romanUrl = source.roman_url?.trim();
+  const detailUrl = romanUrl
+    ? new URL(`/bookslibrary/en/${romanUrl}`, "https://www.dawateislami.net").toString()
+    : undefined;
+
+  const categories = source.category_name
+    ?.split(",")
+    .map((category) => category.trim())
+    .filter(Boolean);
+
+  return {
+    title: decodeHtml(title),
+    description: source.description?.trim() || "Read this book online or explore its available resources.",
+    category: categories?.join(", ") || "Dawat-e-Islami",
+    coverUrl: source.img_url || undefined,
+    downloadUrl: detailUrl,
+    actionLabel: "Open",
+    language: source.language?.trim() || undefined,
+  };
 }
 
-function BookCover({ book }: { book: Book }) {
-  if (book.coverUrl) {
-    return (
-      <div
-        className="h-44 w-full bg-[var(--cover-placeholder)] bg-cover bg-center transition-transform duration-300 group-hover:scale-105"
-        style={{ backgroundImage: `url("${book.coverUrl}")` }}
-        role="img"
-        aria-label={`Cover of ${book.title}`}
-      />
-    );
-  }
+async function getDawatBooks(): Promise<BookWithLanguage[]> {
+  try {
+    const allBooks: BookWithLanguage[] = [];
+    let page = 1;
+    const pageSize = 50;
+    let total = 0;
 
-  return (
-    <div className="flex h-44 w-full items-center justify-center bg-[var(--cover-placeholder)] p-4 text-center">
-      <span className="font-serif text-2xl font-bold text-[var(--ink)]">AMO</span>
-    </div>
-  );
+    while (true) {
+      const response = await fetch("https://www.dawateislami.net/searchapi/book-library/search", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Accept": "application/json",
+          "User-Agent": "Mozilla/5.0",
+          "Origin": "https://www.dawateislami.net",
+          "Referer": "https://www.dawateislami.net/bookslibrary/",
+        },
+        body: JSON.stringify({
+          keyword: "",
+          language: "",
+          categories: [],
+          pn: page,
+          ps: pageSize,
+        }),
+        cache: "force-cache",
+      });
+
+      if (!response.ok) {
+        throw new Error(`Dawat-e-Islami library returned ${response.status}`);
+      }
+
+      const data = (await response.json()) as DawatSearchResponse;
+      const hits = data.hits ?? [];
+      total = Number(data.total?.value ?? 0);
+
+      for (const hit of hits) {
+        const book = getDawatBookFromHit(hit);
+        if (book) {
+          allBooks.push(book);
+        }
+      }
+
+      if (hits.length === 0 || allBooks.length >= total || page * pageSize >= total) {
+        break;
+      }
+
+      page += 1;
+      if (page > 200) break; // safety bound
+    }
+
+    return allBooks;
+  } catch (error) {
+    console.error("Unable to load Dawat-e-Islami books library", error);
+    return [];
+  }
 }
 
 export default async function Home() {
-  const books = await getBooks();
-
-  return (
-    <main className="min-h-screen bg-[var(--paper)] text-[var(--ink)]">
-      <header className="border-b border-[var(--line)] bg-[var(--paper)]">
-        <div className="mx-auto flex max-w-7xl items-end justify-between gap-6 px-5 py-8 sm:px-8 lg:px-10">
-          <div>
-            <div className="mb-4 flex items-center gap-3 text-xs font-bold uppercase tracking-[0.24em] text-[var(--amber-700)]">
-              <span className="h-px w-8 bg-[var(--amber-500)]" />
-              Abde Mustafa
-            </div>
-            <h1 className="font-serif text-4xl font-bold tracking-tight sm:text-5xl">
-              Books Library
-            </h1>
-            <p className="mt-3 max-w-xl text-sm leading-6 text-[var(--muted)] sm:text-base">
-              Explore a growing collection of Islamic books, research, and useful reading.
-            </p>
-          </div>
-          <div className="hidden text-right sm:block">
-            <p className="font-serif text-3xl font-bold text-[var(--amber-700)]">{books.length}</p>
-            <p className="text-xs font-semibold uppercase tracking-[0.18em] text-[var(--muted)]">
-              Books available
-            </p>
-          </div>
-        </div>
-      </header>
-
-      <section className="mx-auto max-w-7xl px-5 py-7 sm:px-8 lg:px-10">
-        <div className="mb-5 flex items-center justify-between">
-          <h2 className="font-serif text-2xl font-bold">Latest additions</h2>
-          <span className="text-sm text-[var(--muted)]">{books.length} titles</span>
-        </div>
-
-        {books.length > 0 ? (
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
-            {books.map((book) => (
-              <article
-                className="group flex min-w-0 flex-col overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--card)] shadow-[0_2px_12px_var(--shadow)] transition-all duration-200 hover:-translate-y-1 hover:shadow-[0_10px_24px_var(--shadow-strong)]"
-                key={`${book.title}-${book.publishedAt ?? ""}`}
-              >
-                <div className="overflow-hidden border-b border-[var(--line)]">
-                  <BookCover book={book} />
-                </div>
-                <div className="flex flex-1 flex-col p-3">
-                  <p className="mb-1 truncate text-[10px] font-bold uppercase tracking-[0.14em] text-[var(--amber-700)]">
-                    {book.category}
-                  </p>
-                  <h3 className="line-clamp-2 min-h-10 font-serif text-sm font-bold leading-5">
-                    {book.title}
-                  </h3>
-                  {book.description && (
-                    <p className="mt-2 line-clamp-2 text-xs leading-4 text-[var(--muted)]">
-                      {book.description}
-                    </p>
-                  )}
-                  <div className="mt-auto flex items-center justify-between gap-2 pt-4">
-                    <span className="truncate text-[10px] text-[var(--muted)]">
-                      {formatDate(book.publishedAt)}
-                    </span>
-                    {book.downloadUrl ? (
-                      <a
-                        className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[var(--amber-500)] px-2 py-1.5 text-[11px] font-bold text-[var(--button-ink)] transition-colors hover:bg-[var(--amber-600)]"
-                        href={book.downloadUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        aria-label={`Download ${book.title} PDF`}
-                      >
-                        PDF <span aria-hidden="true">↓</span>
-                      </a>
-                    ) : (
-                      <span className="text-[10px] text-[var(--muted)]">Read online</span>
-                    )}
-                  </div>
-                </div>
-              </article>
-            ))}
-          </div>
-        ) : (
-          <div className="rounded-xl border border-[var(--line)] bg-[var(--card)] px-6 py-16 text-center">
-            <h2 className="font-serif text-2xl font-bold">The library is taking a moment</h2>
-            <p className="mt-2 text-sm text-[var(--muted)]">
-              Please refresh shortly to browse the latest books.
-            </p>
-          </div>
-        )}
-      </section>
-    </main>
-  );
+  const [books, dawatBooks] = await Promise.all([getBooks(), getDawatBooks()]);
+  return <LibraryClient abdeMustafaBooks={books} dawatBooks={dawatBooks} />;
 }
